@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Telegram bot: Optimal departure time with weather & traffic stats
+Must have:
+  - Расчёт оптимального времени выезда
+  - Учёт погоды и статистики пробок
+Should have:
+  - Прогноз стоимости
+  - Уведомления о лучших интервалах
+Could have:
+  - Персональные рекомендации
+  - Интеграция с календарём (опционально через ICS/OAuth)
+  - Маршруты в быстром доступе (избранные, например 'школа -> дом')
+Won't have:
+  - Голос и 3D визуализация
+"""
+
+import os
+import math
+import json
+import asyncio
+import time
+import logging
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from typing import Optional, Tuple, List, Dict
+from dataclasses import dataclass, field
+from io import BytesIO
+import re
+import requests
+from PIL import Image
+
+try:
+    from staticmap import StaticMap, CircleMarker, Line
+except ImportError:
+    StaticMap = None
+    CircleMarker = None
+    Line = None
+
+from dotenv import load_dotenv
+
+# Telegram
+from telegram import (
+    Update,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ConversationHandler,
+    filters,
+    ContextTypes,
+    JobQueue,
+)
+
+# HTTP
+import aiohttp
+
+# ==== CONFIG ====
+
+load_dotenv()
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "")  # optional
+TOMTOM_API_KEY = os.getenv("TOMTOM_API_KEY", "")            # optional
+GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")  # optional
+
+# базовые допущения (можно менять командами)
+DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "Europe/Moscow")
+DEFAULT_FUEL_PRICE_RUB_PER_L = float(os.getenv("FUEL_PRICE_RUB_PER_L", "55.0"))
+DEFAULT_CONSUMPTION_L_PER_100KM = float(os.getenv("CONSUMPTION_L_PER_100KM", "7.5"))
+DEFAULT_COUNTRY = os.getenv("DEFAULT_COUNTRY", "")
+
+# Курсы валют (статичные значения как запасной вариант)
+EUR_TO_USD_ENV = float(os.getenv("EUR_TO_USD", "1.1"))
+EUR_TO_RUB_ENV = float(os.getenv("EUR_TO_RUB", "100"))
+
+DB_PATH = os.getenv("DB_PATH", "./bot.db")
+
+# Routing backends
+ORS_API_KEY = os.getenv("ORS_API_KEY", "")
+OSRM_URL = os.getenv("OSRM_URL", "https://router.project-osrm.org/route/v1/driving")
+
+DAY_SECONDS = 24 * 60 * 60
+
+@dataclass
+class RatesCache:
+    last_update: float = 0.0
+    rates: Dict[str, float] = field(default_factory=dict)  # курсы: 1 единица валюты = X RUB
+
+rates_cache = RatesCache()
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("bot")
+
+# ==== STORAGE (SQLite, простой слой) ====
+
+
+def db_init():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS users(
+        user_id INTEGER PRIMARY KEY,
+        tz TEXT,
+        fuel_price REAL,
+        consumption REAL
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS favorites(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        name TEXT,
+        origin TEXT,
+        destination TEXT
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS subscriptions(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        origin TEXT,
+        destination TEXT,
+        window_hours INTEGER,
+        threshold_minutes INTEGER,
+        last_notified_utc TEXT
+    )""")
+    conn.commit()
+    conn.close()
+
+
+def db_get_user(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT tz,fuel_price,consumption FROM users WHERE user_id=?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+def db_upsert_user(user_id: int, tz: Optional[str], fuel_price: Optional[float], consumption: Optional[float]):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    exists = db_get_user(user_id)
+    if exists:
+        tz_final = tz if tz else exists[0]
+        fuel_final = fuel_price if fuel_price else exists[1]
+        cons_final = consumption if consumption else exists[2]
+        cur.execute("UPDATE users SET tz=?, fuel_price=?, consumption=? WHERE user_id=?",
+                    (tz_final, fuel_final, cons_final, user_id))
+    else:
+        cur.execute(
+            "INSERT INTO users(user_id, tz, fuel_price, consumption) VALUES(?,?,?,?)",
+            (user_id, tz or DEFAULT_TIMEZONE, fuel_price or DEFAULT_FUEL_PRICE_RUB_PER_L,
+             consumption or DEFAULT_CONSUMPTION_L_PER_100KM),
+        )
+    conn.commit()
+    conn.close()
+
+
+def db_add_favorite(user_id: int, name: str, origin: str, destination: str):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO favorites(user_id,name,origin,destination) VALUES(?,?,?,?)",
+        (user_id, name, origin, destination),
+    )
+    conn.commit()
+    conn.close()
+
+
+def db_list_favorites(user_id: int) -> List[Tuple[int, str, str, str]]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id,name,origin,destination FROM favorites WHERE user_id=?",
+        (user_id,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+async def favadd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        body = update.message.text.split(" ", 1)[1]
+        name_part, route_part = body.split(":", 1)
+        name = name_part.strip()
+
+        # Разбираем маршрут так же, как в /plan
+        origin, dest, _ = parse_plan_args("/plan " + route_part.strip())
+
+    except Exception:
+        await update.message.reply_text(
+            "Формат команды:\n"
+            "/favadd Название : A -> B\n\n"
+            "Например:\n"
+            "/favadd Школа : Дом -> Школа"
+        )
+        return
+
+    db_add_favorite(update.effective_user.id, name, origin, dest)
+    await update.message.reply_text(
+        f"Добавил в избранное: '{name}' — {origin} - {dest}"
+    )
+
+
+def db_save_subscription(user_id: int, origin: str, destination: str, window_hours: int, threshold_minutes: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO subscriptions(user_id,origin,destination,window_hours,threshold_minutes,last_notified_utc)
+                   VALUES(?,?,?,?,?,?)""",
+        (user_id, origin, destination, window_hours, threshold_minutes, None),
+    )
+    conn.commit()
+    conn.close()
+
+
+def db_list_subscriptions() -> List[Tuple[int, int, str, str, int, int, Optional[str]]]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id,user_id,origin,destination,window_hours,threshold_minutes,last_notified_utc FROM subscriptions"
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def db_update_subscription_last_notified(sub_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE subscriptions SET last_notified_utc=? WHERE id=?",
+        (datetime.now(timezone.utc).isoformat(), sub_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+# ==== UTIL: гео, время, эвристики ====
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    R = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(
+        math.radians(lat2)
+    ) * math.sin(dlon / 2) ** 2
+    return 2 * R * math.asin(math.sqrt(a))
+
+
+def normalize_address_text(raw: str) -> str:
+    """Аккуратная авто-доработка адреса.
+
+    1) Чистим пробелы
+    2) Нормализуем сокращения
+    3) Страну подставляем ТОЛЬКО если адрес совсем голый
+       (без запятых и города).
+    """
+    s = raw.strip()
+    s = re.sub(r"\s+", " ", s)
+
+    replacements = {
+        "ул.": "улица",
+        "пр.": "проспект",
+        "пр-т": "проспект",
+        "просп.": "проспект",
+        "ш.": "шоссе",
+        "д.": "дом",
+    }
+    for k, v in replacements.items():
+        s = s.replace(k, v)
+
+    # Если адрес и так полноценный (есть запятая/город) – не лезем
+    has_comma = "," in s
+    has_city_word = any(word in s.lower() for word in ["москва", "spb", "санкт-петербург"])
+
+    if DEFAULT_COUNTRY and not has_comma and not has_city_word:
+        # вот тут подставляем страну, но только для коротких адресов типа "Фили"
+        s = f"{DEFAULT_COUNTRY}, {s}"
+
+    return s
+
+
+
+async def geocode(session: aiohttp.ClientSession, query: str) -> Optional[Tuple[float, float, str]]:
+    """Геокодер с авто-доработкой текста адреса.
+    Сначала пытаемся через Google (если есть ключ), затем fallback на Nominatim."""
+    query_norm = normalize_address_text(query)
+
+    if GOOGLE_MAPS_API_KEY:
+        url = "https://maps.googleapis.com/maps/api/geocode/json"
+        params = {"address": query_norm, "key": GOOGLE_MAPS_API_KEY, "language": "ru"}
+        async with session.get(url, params=params) as r:
+            data = await r.json()
+        if data.get("results"):
+            res = data["results"][0]
+            loc = res["geometry"]["location"]
+            return (loc["lat"], loc["lng"], res.get("formatted_address", query_norm))
+
+    # Fallback (ограничения по rate-limit возможны)
+    url = "https://nominatim.openstreetmap.org/search"
+    params = {"q": query_norm, "format": "json", "limit": 1, "addressdetails": 1}
+    async with session.get(
+        url,
+        params=params,
+        headers={"User-Agent": "plus-optimal-bot", "Accept-Language": "ru"},
+    ) as r:
+        data = await r.json()
+    if data:
+        it = data[0]
+        return (float(it["lat"]), float(it["lon"]), it.get("display_name", query_norm))
+    return None
+
+
+async def route_distance_and_basetime(
+    session: aiohttp.ClientSession,
+    o_lat: float,
+    o_lon: float,
+    d_lat: float,
+    d_lon: float,
+    depart_at_utc: datetime,
+) -> Tuple[float, int, List[Tuple[float, float]]]:
+    """Возвращает (дистанция_km, базовое_время_минуты, геометрия).
+
+    Приоритет бэкендов:
+    1. ORS (если задан ORS_API_KEY)
+    2. OSRM
+    3. TomTom / Google Directions
+    4. Эвристика по времени суток
+    """
+
+    # 1) ORS / OSRM
+    async def _route_via_ors() -> Tuple[float, int, List[Tuple[float, float]]]:
+        if not ORS_API_KEY:
+            raise RuntimeError("ORS_API_KEY is not set")
+        url = "https://api.openrouteservice.org/v2/directions/driving-car"
+        headers = {"Authorization": ORS_API_KEY}
+        body = {
+            "coordinates": [
+                [o_lon, o_lat],
+                [d_lon, d_lat],
+            ],
+            "instructions": False,
+        }
+        async with session.post(url, json=body, headers=headers) as r:
+            data = await r.json()
+        feature = data["features"][0]
+        seg = feature["properties"]["segments"][0]
+        distance_km = seg["distance"] / 1000.0
+        base_minutes = int(seg["duration"] / 60)
+        coords = [(lon, lat) for lon, lat in feature["geometry"]["coordinates"]]
+        return distance_km, base_minutes, coords
+
+    async def _route_via_osrm() -> Tuple[float, int, List[Tuple[float, float]]]:
+        url = f"{OSRM_URL}/{o_lon},{o_lat}:{d_lon},{d_lat}"
+        params = {"overview": "full", "geometries": "geojson"}
+        async with session.get(url, params=params) as r:
+            data = await r.json()
+        route = data["routes"][0]
+        distance_km = route["distance"] / 1000.0
+        base_minutes = int(route["duration"] / 60)
+        coords = [(lon, lat) for lon, lat in route["geometry"]["coordinates"]]
+        return distance_km, base_minutes, coords
+
+    # сначала пробуем ORS/OSRM
+    if ORS_API_KEY:
+        try:
+            return await _route_via_ors()
+        except Exception as e:
+            log.warning(f"ORS routing failed: {e}")
+            try:
+                return await _route_via_osrm()
+            except Exception as e2:
+                log.warning(f"OSRM routing failed: {e2}")
+
+    # 2) Realtime/Forecast-capable route APIs (TomTom / Google)
+    if TOMTOM_API_KEY:
+        url = f"https://api.tomtom.com/routing/1/calculateRoute/{o_lat},{o_lon}:{d_lat},{d_lon}/json"
+        params = {
+            "key": TOMTOM_API_KEY,
+            "traffic": "true",
+            "departAt": depart_at_utc.isoformat().replace("+00:00", "Z"),
+        }
+        async with session.get(url, params=params) as r:
+            data = await r.json()
+        try:
+            s = data["routes"][0]["summary"]
+            distance_km = s["lengthInMeters"] / 1000.0
+            base_minutes = int(s["travelTimeInSeconds"] / 60)
+            geometry = [(o_lon, o_lat), (d_lon, d_lat)]
+            return distance_km, base_minutes, geometry
+        except Exception:
+            pass
+
+    if GOOGLE_MAPS_API_KEY:
+        url = "https://maps.googleapis.com/maps/api/directions/json"
+        params = {
+            "origin": f"{o_lat},{o_lon}",
+            "destination": f"{d_lat},{d_lon}",
+            "departure_time": int(depart_at_utc.timestamp()),
+            "key": GOOGLE_MAPS_API_KEY,
+            "language": "ru",
+            "traffic_model": "best_guess",
+        }
+        async with session.get(url, params=params) as r:
+            data = await r.json()
+        try:
+            leg = data["routes"][0]["legs"][0]
+            distance_km = leg["distance"]["value"] / 1000.0
+            sec = leg.get("duration_in_traffic", leg["duration"])["value"]
+            base_minutes = int(sec / 60)
+            geometry = [(o_lon, o_lat), (d_lon, d_lat)]
+            return distance_km, base_minutes, geometry
+        except Exception:
+            pass
+
+    # 3) Fallback эвристика
+    distance_km = haversine_km(o_lat, o_lon, d_lat, d_lon) * 1.25  # коэффициент «извилистости»
+    local_hour = depart_at_utc.astimezone(ZoneInfo(DEFAULT_TIMEZONE)).hour
+    if 7 <= local_hour < 10 or 16 <= local_hour < 19:
+        avg_speed = 32
+    elif 22 <= local_hour or local_hour < 6:
+        avg_speed = 55
+    else:
+        avg_speed = 42
+    base_minutes = max(5, int((distance_km / avg_speed) * 60))
+    geometry = [(o_lon, o_lat), (d_lon, d_lat)]
+    return distance_km, base_minutes, geometry
+
+
+async def weather_multiplier(session: aiohttp.ClientSession, lat: float, lon: float, when_utc: datetime) -> Dict[str, float]:
+    """
+    Возвращает множители для времени и расхода топлива по погоде.
+    Если есть OpenWeather, берём прогноз для конкретного часа; иначе — 1.0.
+    """
+    mult = {"time": 1.0, "fuel": 1.0, "label": "ясно/нет данных"}
+    if not OPENWEATHER_API_KEY:
+        return mult
+
+    url = "https://api.openweathermap.org/data/3.0/onecall"
+    params = {"lat": lat, "lon": lon, "appid": OPENWEATHER_API_KEY, "units": "metric", "lang": "ru", "exclude": "minutely"}
+    async with session.get(url, params=params) as r:
+        data = await r.json()
+
+    # выберем ближайший час из hourly
+    target_ts = int(when_utc.replace(minute=0, second=0, microsecond=0).timestamp())
+    hourly = data.get("hourly", [])
+    if not hourly:
+        return mult
+    h = min(hourly, key=lambda x: abs(x["dt"] - target_ts))
+
+    desc = h.get("weather", [{}])[0].get("description", "")
+    main = h.get("weather", [{}])[0].get("main", "")
+    rain = h.get("rain", {}).get("1h", 0.0)
+    snow = h.get("snow", {}).get("1h", 0.0)
+
+    # Простая шкала:
+    # дождь/слякоть: +10–15% ко времени, +7–10% к топливу
+    # снег/гололёд: +20–30% ко времени, +10–15% к топливу
+    if snow > 0 or main.lower() == "snow":
+        mult["time"] = 1.25
+        mult["fuel"] = 1.12
+        mult["label"] = f"снег ({desc})"
+    elif rain > 0 or main.lower() == "rain" or "дожд" in desc.lower():
+        mult["time"] = 1.12
+        mult["fuel"] = 1.08
+        mult["label"] = f"дождь ({desc})"
+    elif main.lower() in {"thunderstorm", "drizzle"}:
+        mult["time"] = 1.15
+        mult["fuel"] = 1.10
+        mult["label"] = f"{desc}"
+    else:
+        mult["label"] = desc or "ясно"
+    return mult
+
+
+def congestion_multiplier_by_hour(local_hour: int) -> float:
+    """
+    Исторические/типовые коэффициенты загруженности (если нет live-traffic).
+    """
+    if 7 <= local_hour < 10 or 16 <= local_hour < 19:
+        return 1.30  # +30% к времени
+    if 22 <= local_hour or local_hour < 6:
+        return 0.88  # -12% к времени ночью
+    return 1.00
+
+
+def personal_reco_adjust(user_profile: Dict, dt_local: datetime) -> float:
+    """
+    Небольшой «персональный» множитель по предпочтениям пользователя (Could have).
+    Здесь — заглушка: если пользователь часто ездит в выходные утром, поощрим утро выходных (-3%).
+    """
+    wday = dt_local.weekday()  # 0..6
+    hour = dt_local.hour
+    if wday in (5, 6) and 8 <= hour < 12:
+        return 0.97
+    return 1.0
+
+
+def estimate_fuel_cost_rub(
+    distance_km: float,
+    fuel_price_rub_per_l: float,
+    consumption_l_per_100km: float,
+    fuel_mult: float,
+) -> float:
+    """Расчёт стоимости топлива в RUB."""
+    liters = distance_km * consumption_l_per_100km / 100.0
+    return liters * fuel_price_rub_per_l * fuel_mult
+
+
+async def evaluate_departure(
+    session: aiohttp.ClientSession,
+    origin: str,
+    destination: str,
+    tz_str: str,
+    start_local: datetime,
+    end_local: datetime,
+    user_profile: Dict,
+) -> Dict:
+    """Перебираем моменты выезда (каждые 30 минут) и ищем лучший.
+
+    Возвращает словарь с лучшим интервалом, топ-3 и геометрией маршрута.
+    """
+    ge_o = await geocode(session, origin)
+    ge_d = await geocode(session, destination)
+    if not ge_o or not ge_d:
+        raise RuntimeError("Не удалось распознать адрес. Уточните origin/destination.")
+
+    o_lat, o_lon, o_label = ge_o
+    d_lat, d_lon, d_label = ge_d
+
+    tz = ZoneInfo(tz_str)
+    candidates: List[Dict] = []
+    cursor_local = start_local.replace(
+        minute=(0 if start_local.minute < 30 else 30),
+        second=0,
+        microsecond=0,
+    )
+
+    while cursor_local <= end_local:
+        depart_local = cursor_local
+        depart_utc = depart_local.astimezone(timezone.utc)
+
+        # базовый маршрут/время (без множителей)
+        distance_km, base_min, geometry = await route_distance_and_basetime(
+            session, o_lat, o_lon, d_lat, d_lon, depart_utc
+        )
+
+        # погодный множитель
+        wmult = await weather_multiplier(session, o_lat, o_lon, depart_utc)
+
+        # загруженность (историческая/типовая)
+        cong_mult = congestion_multiplier_by_hour(depart_local.hour)
+
+        # персональный сдвиг
+        pref_mult = personal_reco_adjust(user_profile, depart_local)
+
+        time_min = int(round(base_min * wmult["time"] * cong_mult * pref_mult))
+
+        # стоимость: топливо * множители погоды
+        fuel_price_rub = user_profile.get("fuel_price", DEFAULT_FUEL_PRICE_RUB_PER_L)
+        cons = user_profile.get("consumption", DEFAULT_CONSUMPTION_L_PER_100KM)
+        fuel_mult = wmult["fuel"]
+        cost_rub = estimate_fuel_cost_rub(distance_km, fuel_price_rub, cons, fuel_mult)
+
+        # целевая функция: 70% время + 30% стоимость (масштабируем рубли)
+        score = 0.7 * time_min + 0.3 * (cost_rub / 10.0)
+
+        candidates.append(
+            {
+                "depart_local": depart_local,
+                "distance_km": distance_km,
+                "base_min": base_min,
+                "time_min": time_min,
+                "cost_rub": cost_rub,
+                "weather": wmult["label"],
+                "congestion_mult": cong_mult,
+                "geometry": geometry,
+                "score": score,
+            }
+        )
+
+        cursor_local += timedelta(minutes=30)
+
+    best = min(candidates, key=lambda x: x["score"])
+    top3 = sorted(candidates, key=lambda x: x["score"])[:3]
+
+    return {
+        "origin_label": o_label,
+        "destination_label": d_label,
+        "best": best,
+        "top3": top3,
+        "all": candidates,
+        "geometry": best.get("geometry"),
+    }
+
+
+# ==== UTIL: валюты и формат денег ====
+
+
+def fetch_rates_from_api() -> Dict[str, float]:
+    """Загружаем курсы валют к RUB (1 единица = X RUB).
+
+    Пытаемся использовать публичное API exchangerate.host.
+    Если не удалось — используем значения из .env как запасной вариант.
+    """
+    try:
+        resp = requests.get(
+            "https://api.exchangerate.host/latest",
+            params={"base": "RUB", "symbols": "USD,EUR"},
+            timeout=10,
+        )
+        data = resp.json()
+        rates = data.get("rates", {})
+        # API возвращает: 1 RUB = rates["USD"] USD, т.е. USD за RUB
+        # нам нужно RUB за 1 USD/EUR, поэтому берём обратное значение
+        usd_per_rub = rates.get("USD")
+        eur_per_rub = rates.get("EUR")
+        if not usd_per_rub or not eur_per_rub:
+            raise RuntimeError("Rates missing in response")
+        rub_per_usd = 1.0 / usd_per_rub
+        rub_per_eur = 1.0 / eur_per_rub
+        return {"USD": rub_per_usd, "EUR": rub_per_eur}
+    except Exception as e:
+        log.warning(f"FX API failed, using env fallback: {e}")
+        # 1 EUR = EUR_TO_RUB_ENV RUB, 1 EUR = EUR_TO_USD_ENV USD
+        # => 1 USD = EUR_TO_RUB_ENV / EUR_TO_USD_ENV RUB
+        rub_per_eur = EUR_TO_RUB_ENV
+        rub_per_usd = EUR_TO_RUB_ENV / EUR_TO_USD_ENV if EUR_TO_USD_ENV else EUR_TO_RUB_ENV
+        return {"USD": rub_per_usd, "EUR": rub_per_eur}
+
+
+def ensure_rates_actual() -> None:
+    """Обновляем кэш курсов не чаще раза в сутки."""
+    now = time.time()
+    if (now - rates_cache.last_update > DAY_SECONDS) or (not rates_cache.rates):
+        rates_cache.rates = fetch_rates_from_api()
+        rates_cache.last_update = now
+        log.info(f"FX rates updated: {rates_cache.rates}")
+
+
+def convert(amount: float, cur_from: str, cur_to: str) -> float:
+    """Конвертация между валютами через RUB.
+
+    В кэше храним курс: 1 единица валюты = X RUB.
+    """
+    cur_from = cur_from.upper()
+    cur_to = cur_to.upper()
+
+    if cur_from == cur_to:
+        return amount
+
+    ensure_rates_actual()
+
+    # все курсы выражены к RUB
+    if cur_from != "RUB" and cur_to == "RUB":
+        rate = rates_cache.rates[cur_from]
+        return amount * rate
+    if cur_from == "RUB" and cur_to != "RUB":
+        rate = rates_cache.rates[cur_to]
+        return amount / rate
+
+    # cur_from -> RUB -> cur_to
+    amount_rub = convert(amount, cur_from, "RUB")
+    return convert(amount_rub, "RUB", cur_to)
+
+
+def format_money(amount: float, currency: Optional[str] = None) -> str:
+    """Красивое форматирование суммы, по умолчанию в RUB."""
+    cur = (currency or "RUB").upper()
+    symbol = {"RUB": "₽", "EUR": "€", "USD": "$"}.get(cur, cur)
+    return f"{amount:,.2f} {symbol}".replace(",", " ")
+
+
+# ==== UTIL: карта маршрута ====
+
+
+def render_route_map(
+    points: List[Tuple[float, float]],
+    width: int = 800,
+    height: int = 600,
+) -> Optional[bytes]:
+    """Рисуем статичную карту маршрута с помощью staticmap.
+
+    Возвращает PNG в байтах или None, если библиотека недоступна
+    либо список точек пустой.
+    """
+    if not points or StaticMap is None:
+        return None
+
+    m = StaticMap(width, height)
+
+    line = Line(points, 3)
+    m.add_line(line)
+
+    start = points[0]
+    end = points[-1]
+    m.add_marker(CircleMarker(start, 10))
+    if end != start:
+        m.add_marker(CircleMarker(end, 10))
+
+    image = m.render()
+    bio = BytesIO()
+    image.save(bio, format="PNG")
+    return bio.getvalue()
+
+
+async def send_route_map(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    points: List[Tuple[float, float]],
+    caption: str = "Маршрут на карте",
+) -> None:
+    """Отправка карты маршрута пользователю."""
+    img_bytes = render_route_map(points)
+    if not img_bytes:
+        return
+
+    bio = BytesIO()
+    bio.write(img_bytes)
+    bio.name = "route.png"
+    bio.seek(0)
+    await context.bot.send_photo(chat_id=chat_id, photo=bio, caption=caption)
+
+
+# ==== TELEGRAM HANDLERS ====
+
+
+HELP_TEXT = (
+    "Я помогу выбрать лучшее время выезда с учётом погоды и пробок.\n\n"
+    "Команды:\n"
+    "/start — начало и быстрые кнопки\n"
+    "/plan <origin> -> <destination> [в часах, по умолчанию 24] — найти лучшее время в ближайшем окне\n"
+    "   пример: /plan Лахти  -> Хельсинки 12\n"
+    "/subscribe <origin> -> <destination> [окно_часов] [порог_минут] — уведомлять о лучших интервалах\n"
+    "   пример: /subscribe Дом -> Офис 12 55\n"
+    "/favorites — показать избранные маршруты\n"
+    "/favadd <имя> : <origin> -> <destination> — добавить избранный\n"
+    "/setfuel <₽/л> — цена топлива (по умолчанию RUB)\n"
+    "/setcons <л/100км> — расход авто\n"
+    "/settz <Europe/Helsinki> — часовой пояс\n"
+    "/help — помощь"
+)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    db_upsert_user(user.id, tz=None, fuel_price=None, consumption=None)
+    kb = ReplyKeyboardMarkup(
+        [[KeyboardButton("/help")],
+         [KeyboardButton("/favorites")]],
+        resize_keyboard=True
+    )
+    await update.message.reply_text(
+        "Привет! Я подскажу, когда лучше выезжать.\n\n" + HELP_TEXT,
+        reply_markup=kb
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(HELP_TEXT)
+
+
+def parse_plan_args(text: str) -> Tuple[str, str, int]:
+    """
+    /plan A -> B 12
+    """
+    try:
+        body = text.split(" ", 1)[1].strip()
+    except Exception:
+        raise ValueError("Уточните формат: /plan <origin> -> <destination> [часы]")
+    parts = body.split("->")
+    if len(parts) < 2:
+        raise ValueError("Нужен разделитель '->'")
+    origin = parts[0].strip()
+    right = parts[1].strip()
+    tokens = right.split()
+    if len(tokens) >= 2 and tokens[-1].isdigit():
+        hours = int(tokens[-1])
+        destination = " ".join(tokens[:-1]).strip()
+    else:
+        hours = 24
+        destination = right
+    if not origin or not destination:
+        raise ValueError("Не распознал origin/destination")
+    return origin, destination, hours
+
+
+async def plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        origin, destination, hours = parse_plan_args(update.message.text)
+    except Exception as e:
+        await update.message.reply_text(
+            f"Ошибка: {e}\nПример: /plan Лахти -> Хельсинки 12"
+        )
+        return
+
+    row = db_get_user(update.effective_user.id)
+    tz = row[0] if row else DEFAULT_TIMEZONE
+    fuel_price = row[1] if row else DEFAULT_FUEL_PRICE_RUB_PER_L
+    cons = row[2] if row else DEFAULT_CONSUMPTION_L_PER_100KM
+
+    user_profile = {"fuel_price": fuel_price, "consumption": cons}
+
+    tz_obj = ZoneInfo(tz)
+    now_local = datetime.now(tz_obj)
+    start_local = now_local
+    end_local = now_local + timedelta(hours=hours)
+
+    await update.message.reply_text("Считаю оптимальные интервалы...")
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+        try:
+            result = await evaluate_departure(
+                session, origin, destination, tz, start_local, end_local, user_profile
+            )
+        except Exception as e:
+            await update.message.reply_text(f"Не удалось рассчитать: {e}")
+            return
+
+    best = result["best"]
+
+    # Время: UTC + Москва
+    best_local = best["depart_local"]
+    best_utc = best_local.astimezone(timezone.utc)
+    best_msk = best_local.astimezone(ZoneInfo("Europe/Moscow"))
+
+    # Стоимость (база — RUB)
+    ensure_rates_actual()
+    cost_rub = best["cost_rub"]
+    cost_eur = convert(cost_rub, "RUB", "EUR")
+    cost_usd = convert(cost_rub, "RUB", "USD")
+
+    # Топ-3
+    top3_lines: List[str] = []
+    for it in result["top3"]:
+        local_msk = it["depart_local"].astimezone(ZoneInfo("Europe/Moscow"))
+        cr = it["cost_rub"]
+        ce = convert(cr, "RUB", "EUR")
+        cu = convert(cr, "RUB", "USD")
+        top3_lines.append(
+            f"— {local_msk.strftime('%H:%M')} : {it['time_min']} мин, "
+            f"{cr:.0f} ₽ / €{ce:.2f} / ${cu:.2f}"
+        )
+
+    text = (
+        f"Лучшее окно выезда для *{result['origin_label']} - {result['destination_label']}*:\n"
+        f"• Время (UTC): *{best_utc.strftime('%Y-%m-%d %H:%M')}*\n"
+        f"• Время (Москва): *{best_msk.strftime('%Y-%m-%d %H:%M')}*\n"
+        f"• Оценка пути: ~*{best['time_min']} мин* на ~{best['distance_km']:.1f} км\n"
+        f"• Погода: {best['weather']}\n"
+        f"• Стоимость: {cost_rub:.0f} ₽ / €{cost_eur:.2f} / ${cost_usd:.2f}\n\n"
+        f"Топ-3 интервала:\n" + "\n".join(top3_lines)
+    )
+
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+    geometry = result.get("geometry")
+    if geometry:
+        await send_route_map(context, update.effective_chat.id, geometry, caption="Маршрут на карте")
+
+
+async def setfuel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        price = float(context.args[0])
+    except Exception:
+        await update.message.reply_text("Укажите цену ₽/л, например: /setfuel 55")
+        return
+    db_upsert_user(update.effective_user.id, tz=None, fuel_price=price, consumption=None)
+    await update.message.reply_text(f"Ок, цена топлива: {price:.2f} ₽/л")
+
+
+async def setcons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        cons = float(context.args[0])
+    except Exception:
+        await update.message.reply_text("Укажите расход л/100км, например: /setcons 7.2")
+        return
+    db_upsert_user(update.effective_user.id, tz=None, fuel_price=None, consumption=cons)
+    await update.message.reply_text(f"Ок, расход: {cons:.1f} л/100км")
+
+
+async def settz(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        tz = context.args[0]
+        _ = ZoneInfo(tz)  # validate
+    except Exception:
+        await update.message.reply_text("Укажите IANA TZ, например: /settz Europe/Helsinki")
+        return
+    db_upsert_user(update.effective_user.id, tz=tz, fuel_price=None, consumption=None)
+    await update.message.reply_text(f"Часовой пояс обновлён: {tz}")
+
+
+async def favorites(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rows = db_list_favorites(update.effective_user.id)
+    if not rows:
+        await update.message.reply_text(
+            "Избранных маршрутов пока нет. Добавьте: /favadd Название : A -> B"
+        )
+        return
+
+    lines = []
+    for fid, name, origin, dest in rows:
+        lines.append(
+            f"• *{name}*: {origin} - {dest}\n   /plan {origin} -> {dest} 12"
+        )
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /subscribe A -> B [окно_часов] [порог_минут]
+    Бот будет раз в 30 мин смотреть ближайшее окно и слать уведомление, если найден лучший слот с оценкой <= порога минут.
+    """
+    try:
+        body = update.message.text.split(" ", 1)[1]
+    except Exception:
+        await update.message.reply_text("Формат: /subscribe A -> B [окно_часов] [порог_минут]")
+        return
+    # разберём как /plan
+    origin, dest, hours = parse_plan_args("/plan " + body)
+    # попытаемся вытащить порог минут в конце
+    toks = body.split()
+    threshold = 999
+    if toks and toks[-1].isdigit():
+        threshold = int(toks[-1])
+    db_save_subscription(update.effective_user.id, origin, dest, hours, threshold)
+    await update.message.reply_text(f"Подписка оформлена: {origin} - {dest}, окно {hours}ч, порог {threshold} мин.")
+
+
+# ==== NOTIFICATIONS (JobQueue) ====
+
+
+async def notifications_job(context: ContextTypes.DEFAULT_TYPE):
+    rows = db_list_subscriptions()
+    if not rows:
+        return
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+        for sub_id, user_id, origin, dest, window_hours, threshold, last_iso in rows:
+            row = db_get_user(user_id)
+            tz = (row[0] if row else DEFAULT_TIMEZONE)
+            fuel_price = (row[1] if row else DEFAULT_FUEL_PRICE_RUB_PER_L)
+            cons = (row[2] if row else DEFAULT_CONSUMPTION_L_PER_100KM)
+            tz_obj = ZoneInfo(tz)
+            user_profile = {"fuel_price": fuel_price, "consumption": cons}
+
+            now_local = datetime.now(tz_obj)
+            start_local = now_local
+            end_local = now_local + timedelta(hours=window_hours)
+
+            try:
+                result = await evaluate_departure(session, origin, dest, tz, start_local, end_local, user_profile)
+                best = result["best"]
+                if best["time_min"] <= threshold:
+                    # простая анти-спам защита: слать не чаще раза в 3 часа
+                    ok_to_send = True
+                    if last_iso:
+                        last_dt = datetime.fromisoformat(last_iso)
+                        if datetime.now(timezone.utc) - last_dt < timedelta(hours=3):
+                            ok_to_send = False
+                    if ok_to_send:
+                        text = (f"Лучшее время выезда сегодня для *{origin} - {dest}*:\n"
+                                f"• {best['depart_local'].strftime('%H:%M')} ({tz}) ≈ {best['time_min']} мин, {best['cost_rub']:.0f} ₽\n"
+                                f"• Погода: {best['weather']}")
+                        try:
+                            await context.bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
+                            db_update_subscription_last_notified(sub_id)
+                        except Exception as e:
+                            log.warning(f"Failed to notify {user_id}: {e}")
+            except Exception as e:
+                log.warning(f"Subscription calc failed (#{sub_id}): {e}")
+
+
+# ==== MAIN ====
+
+
+def main():
+    db_init()
+
+    if not TELEGRAM_TOKEN:
+        raise SystemExit("Set TELEGRAM_TOKEN in .env")
+
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("plan", plan))
+    app.add_handler(CommandHandler("setfuel", setfuel))
+    app.add_handler(CommandHandler("setcons", setcons))
+    app.add_handler(CommandHandler("settz", settz))
+    app.add_handler(CommandHandler("favorites", favorites))
+    app.add_handler(CommandHandler("favadd", favadd))
+    app.add_handler(CommandHandler("subscribe", subscribe))
+
+    # нотификации каждые 30 минут
+    app.job_queue.run_repeating(notifications_job, interval=30 * 60, first=30)
+
+    app.run_polling(close_loop=False)
+
+
+if __name__ == "__main__":
+    main()
