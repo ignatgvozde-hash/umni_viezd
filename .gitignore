@@ -1,0 +1,16 @@
+# ключи и личные данные — не публикуем
+.env
+*.db
+
+# окружение и служебные файлы
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
+.claude/
+*.docx
+old_version/
+
+# решения олимпиадных задач, к проекту не относятся
+shvb*.py
+test_result.json

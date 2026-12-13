@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="light" data-color="blue">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Умный выезд</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+
+    <!-- HEADER -->
+    <header>
+      <div class="header-inner">
+        <div>
+          <h1>🚗 Умный выезд</h1>
+          <p class="subtitle">Найди лучшее время отправления с учётом пробок и погоды</p>
+        </div>
+        <button id="theme-toggle" class="btn-theme" title="Переключить тему">☀️</button>
+      </div>
+    </header>
+
+    <!-- TABS -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="plan">Маршрут</button>
+      <button class="tab" data-tab="history">История</button>
+      <button class="tab" data-tab="favorites">Избранное</button>
+      <button class="tab" data-tab="settings">Настройки</button>
+    </nav>
+
+    <!-- TAB: PLAN -->
+    <section id="tab-plan" class="tab-content active">
+      <form id="plan-form" class="card">
+        <div class="field">
+          <label>Откуда</label>
+          <input id="origin" type="text" placeholder="Например: Москва, Тверская 1" autocomplete="off" required />
+        </div>
+        <div class="field">
+          <label>Куда</label>
+          <input id="destination" type="text" placeholder="Например: Москва, Красная площадь" autocomplete="off" required />
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>Дата прибытия</label>
+            <input id="arrive-date" type="date" required />
+          </div>
+          <div class="field">
+            <label>Время прибытия</label>
+            <input id="arrive-time" type="time" required />
+          </div>
+        </div>
+        <button type="submit" id="plan-btn" class="btn-primary">Рассчитать</button>
+      </form>
+
+      <div id="result" class="hidden">
+        <div class="card result-best">
+          <div class="result-label">Лучшее время выезда</div>
+          <div class="result-time" id="res-depart">—</div>
+          <div class="result-meta" id="res-arrive">прибытие ~—</div>
+          <div class="result-stats" id="res-stats"></div>
+        </div>
+
+        <div class="card">
+          <h3>Объяснение расчёта</h3>
+          <ul id="res-explanation"></ul>
+        </div>
+
+        <div class="card">
+          <h3>Топ-3 варианта</h3>
+          <table id="res-top3" class="table"></table>
+        </div>
+
+        <div class="card">
+          <h3>Все варианты</h3>
+          <div id="chart-wrap">
+            <canvas id="chart"></canvas>
+          </div>
+        </div>
+
+        <div class="card save-section">
+          <input id="fav-name" type="text" placeholder="Название маршрута (для сохранения)" />
+          <button class="btn-secondary" id="save-btn">Сохранить в избранное</button>
+        </div>
+      </div>
+
+      <div id="error-msg" class="error hidden"></div>
+      <div id="loading" class="loading hidden">Считаю… это может занять несколько секунд ⏳</div>
+    </section>
+
+    <!-- TAB: HISTORY -->
+    <section id="tab-history" class="tab-content hidden">
+      <div class="card">
+        <h3>История запросов</h3>
+        <div id="history-list"><p class="muted">Загрузка…</p></div>
+      </div>
+    </section>
+
+    <!-- TAB: FAVORITES -->
+    <section id="tab-favorites" class="tab-content hidden">
+      <div class="card">
+        <h3>Избранные маршруты</h3>
+        <div id="favorites-list"><p class="muted">Загрузка…</p></div>
+      </div>
+    </section>
+
+    <!-- TAB: SETTINGS -->
+    <section id="tab-settings" class="tab-content hidden">
+      <form id="settings-form">
+
+        <!-- ── Автомобиль ── -->
+        <div class="card">
+          <div class="settings-section-header">
+            <h3>Автомобиль</h3>
+            <div class="mode-toggle">
+              <button type="button" class="mode-btn active" id="mode-preset">Тип авто</button>
+              <button type="button" class="mode-btn" id="mode-manual">Вручную</button>
+            </div>
+          </div>
+
+          <!-- Пресеты -->
+          <div id="vehicle-presets">
+            <div class="vehicle-grid" id="vehicle-grid">
+              <!-- заполняется из JS -->
+            </div>
+          </div>
+
+          <!-- Ручной ввод -->
+          <div id="vehicle-manual" class="hidden">
+            <div class="field" style="margin-top:4px">
+              <label>Расход (л/100 км)</label>
+              <input id="s-consumption" type="number" min="1" max="50" step="0.5" placeholder="7.5" />
+            </div>
+          </div>
+
+          <div class="field" style="margin-top:12px">
+            <label>Цена топлива (₽/л)</label>
+            <input id="s-fuel-price" type="number" min="1" max="999" step="0.5" placeholder="55" />
+          </div>
+        </div>
+
+        <!-- ── Маршрут ── -->
+        <div class="card">
+          <h3>Маршрут</h3>
+          <div class="field-row">
+            <div class="field">
+              <label>Валюта стоимости</label>
+              <select id="s-currency">
+                <option value="RUB">₽ Рубли (RUB)</option>
+                <option value="EUR">€ Евро (EUR)</option>
+                <option value="USD">$ Доллары (USD)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Часовой пояс (UTC)</label>
+              <select id="s-timezone">
+                <!-- заполняется из JS -->
+              </select>
+            </div>
+          </div>
+          <div class="settings-hint">
+            Курсы валют: 1 EUR = <span id="rate-eur">—</span> ₽ &nbsp;·&nbsp; 1 USD = <span id="rate-usd">—</span> ₽
+            <br>Для обновления задайте <code>EUR_TO_RUB</code> и <code>EUR_TO_USD</code> в <code>.env</code>
+          </div>
+        </div>
+
+        <!-- ── Внешний вид ── -->
+        <div class="card">
+          <h3>Внешний вид</h3>
+
+          <label class="settings-label">Тема</label>
+          <div class="theme-btns">
+            <button type="button" class="theme-opt" id="theme-light" data-val="light">
+              ☀️ Светлая
+            </button>
+            <button type="button" class="theme-opt" id="theme-dark" data-val="dark">
+              🌙 Тёмная
+            </button>
+          </div>
+
+          <label class="settings-label" style="margin-top:16px">Акцентный цвет</label>
+          <div class="color-palette" id="color-palette">
+            <button type="button" class="color-chip" data-color="blue"   title="Синий"    style="background:#2563eb"></button>
+            <button type="button" class="color-chip" data-color="red"    title="Красный"  style="background:#dc2626"></button>
+            <button type="button" class="color-chip" data-color="orange" title="Оранжевый"style="background:#ea580c"></button>
+            <button type="button" class="color-chip" data-color="green"  title="Зелёный"  style="background:#16a34a"></button>
+            <button type="button" class="color-chip" data-color="purple" title="Фиолетовый"style="background:#9333ea"></button>
+            <button type="button" class="color-chip" data-color="pink"   title="Розовый"  style="background:#db2777"></button>
+            <button type="button" class="color-chip" data-color="yellow" title="Жёлтый"   style="background:#ca8a04"></button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn-primary">Сохранить настройки</button>
+        <div id="settings-saved" class="settings-ok hidden">Настройки сохранены ✓</div>
+
+      </form>
+    </section>
+
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
